@@ -1,0 +1,164 @@
+name: DevSecOps security assessment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# The workflow reads repository contents only. No deployment, package publication,
+# pull-request write, or id-token permission is required for this assessment.
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  security-assessment:
+    name: Source and dependency assessment
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    env:
+      JUICE_SHOP_COMMIT: 9fdb1f8f09d13bf12b18219ace3d8f7c3d77222f
+      REPORT_DIR: ${{ github.workspace }}/security-reports/ci
+      SEMGREP_IMAGE: semgrep/semgrep:1.189.0
+      GITLEAKS_IMAGE: zricethezav/gitleaks:8.30.0
+      NODE_IMAGE: node:22-bookworm-slim
+      TRIVY_IMAGE: aquasec/trivy:0.77.0
+
+    steps:
+      # Full history is required before Gitleaks runs its Git-history scan.
+      - name: Check out assessment repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create report directory
+        run: mkdir -p "$REPORT_DIR"
+
+      # This runs before Juice Shop is cloned. It therefore scans this assessment
+      # repository and its Git history, not Juice Shop's intentionally insecure lab source.
+      - name: Scan assessment repository history for secrets
+        id: gitleaks
+        continue-on-error: true
+        run: |
+          set +e
+          docker run --rm \
+            --mount type=bind,src="$GITHUB_WORKSPACE",dst=/repo,readonly \
+            --mount type=bind,src="$REPORT_DIR",dst=/reports \
+            "$GITLEAKS_IMAGE" \
+            detect --source /repo --redact --report-format json \
+            --report-path /reports/gitleaks-results.json --exit-code 1
+          scan_exit=$?
+          echo "exit_code=$scan_exit" >> "$GITHUB_OUTPUT"
+          echo "Gitleaks exit code: $scan_exit"
+          exit 0
+
+      - name: Check out pinned OWASP Juice Shop source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: juice-shop/juice-shop
+          ref: ${{ env.JUICE_SHOP_COMMIT }}
+          path: reference/juice-shop
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify pinned Juice Shop revision
+        working-directory: reference/juice-shop
+        run: |
+          actual_commit="$(git rev-parse HEAD)"
+          test "$actual_commit" = "$JUICE_SHOP_COMMIT"
+
+      # Report-only: the command exit code is logged but does not block the job.
+      - name: Run Semgrep security rules
+        id: semgrep
+        continue-on-error: true
+        run: |
+          set +e
+          docker run --rm \
+            --mount type=bind,src="$GITHUB_WORKSPACE/reference/juice-shop",dst=/src,readonly \
+            --mount type=bind,src="$REPORT_DIR",dst=/reports \
+            "$SEMGREP_IMAGE" \
+            semgrep scan --config p/security-audit --metrics off \
+            --exclude node_modules --exclude frontend/node_modules \
+            --exclude frontend/dist --exclude build \
+            --json --output /reports/semgrep-results.json /src
+          scan_exit=$?
+          echo "exit_code=$scan_exit" >> "$GITHUB_OUTPUT"
+          echo "Semgrep exit code: $scan_exit"
+          exit 0
+
+      # --package-lock-only reads the lockfile; it does not run npm install or
+      # Juice Shop lifecycle scripts. Findings are report-only in this first phase.
+      - name: Audit root npm lockfile without installing dependencies
+        id: npm_audit
+        continue-on-error: true
+        run: |
+          set +e
+          docker run --rm \
+            --mount type=bind,src="$GITHUB_WORKSPACE/reference/juice-shop",dst=/workspace,readonly \
+            --mount type=bind,src="$REPORT_DIR",dst=/reports \
+            --workdir /workspace \
+            "$NODE_IMAGE" \
+            sh -c 'npm audit --package-lock-only --omit=dev --json > /reports/npm-audit-results.json'
+          scan_exit=$?
+          echo "exit_code=$scan_exit" >> "$GITHUB_OUTPUT"
+          echo "npm audit exit code: $scan_exit"
+          exit 0
+
+      - name: Scan Juice Shop dependency files with Trivy
+        id: trivy
+        continue-on-error: true
+        run: |
+          set +e
+          docker run --rm \
+            --mount type=bind,src="$GITHUB_WORKSPACE/reference/juice-shop",dst=/src,readonly \
+            --mount type=bind,src="$REPORT_DIR",dst=/reports \
+            "$TRIVY_IMAGE" \
+            fs --scanners vuln --format json --output /reports/trivy-results.json /src
+          scan_exit=$?
+          echo "exit_code=$scan_exit" >> "$GITHUB_OUTPUT"
+          echo "Trivy exit code: $scan_exit"
+          exit 0
+
+      - name: Generate CycloneDX SBOM with Trivy
+        id: sbom
+        continue-on-error: true
+        run: |
+          set +e
+          docker run --rm \
+            --mount type=bind,src="$GITHUB_WORKSPACE/reference/juice-shop",dst=/src,readonly \
+            --mount type=bind,src="$REPORT_DIR",dst=/reports \
+            "$TRIVY_IMAGE" \
+            fs --format cyclonedx --output /reports/juice-shop-sbom.json /src
+          scan_exit=$?
+          echo "exit_code=$scan_exit" >> "$GITHUB_OUTPUT"
+          echo "SBOM generation exit code: $scan_exit"
+          exit 0
+
+      # always() retains reports when a scanner finds issues or has an execution problem.
+      - name: Upload security reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: devsecops-security-reports
+          path: security-reports/ci/
+          if-no-files-found: warn
+          retention-days: 14
+
+      # This gate is intentionally last, so a detected secret never prevents the
+      # remaining scanners or report collection. Gitleaks uses a non-zero result for
+      # a potential leak or scanner error; human triage distinguishes the two.
+      - name: Enforce Gitleaks secret-detection gate
+        if: ${{ always() }}
+        run: |
+          if [[ "${{ steps.gitleaks.outputs.exit_code }}" != "0" ]]; then
+            echo "::error::Gitleaks reported potential secrets or did not complete. Triage the redacted report and job log; rotate and remove genuine secrets before merging."
+            exit 1
+          fi
