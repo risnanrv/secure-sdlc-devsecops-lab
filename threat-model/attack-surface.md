@@ -1,0 +1,33 @@
+# Phase 2 Attack Surface
+
+## Method and terminology
+
+An **attack surface** is every place where a user, another system, or a file can provide data or cause the application to perform an action. The entries below are verified interfaces or interface groups. “Potential security concerns” are review questions, not confirmed vulnerabilities.
+
+Unless a path begins with `reference/juice-shop/`, source paths are relative to `reference/juice-shop/`.
+
+| Interface/component | Source evidence | Purpose | Potential security concerns to assess |
+|---|---|---|---|
+| Angular SPA and hash routes | `frontend/src/main.ts`; `frontend/src/app/app.routing.ts` | Browser UI for shopping, accounts, administration, privacy, chat and training pages | Client-side route guards are presentation controls; sensitive actions need server-side enforcement. User-controlled route/query values need safe handling. |
+| Static SPA and public assets | `server.ts` mounts `frontend/dist/frontend`; `routes/angular.ts` fallback | Delivers browser code, images and frontend routes | Asset exposure, cache behavior, source-map deployment choice, and consistency of fallback behavior. |
+| Generic `/api/*` resources | `server.ts` `finale.resource` loop; generated resources include Users, Products, BasketItems, Cards, Addresses, Challenges, etc. | CRUD-style JSON interfaces backed by Sequelize models | Per-method and per-object authorization, field exposure, mass assignment, and validation should be assessed for every enabled resource. |
+| Account registration and login | `/api/Users` and `/rest/user/login` registrations in `server.ts`; `routes/login.ts` | Create users and issue authenticated sessions | Credential abuse resistance, generic errors, password protection, field allowlists, and token issuance controls. |
+| Account recovery and security-question interfaces | `/rest/user/reset-password`; `/rest/user/security-question`; `routes/resetPassword.ts`; `routes/securityQuestion.ts` | Password recovery flow | Rate limits, answer protection, account enumeration, and recovery-token/session binding. |
+| JWT/session propagation | `lib/insecurity.ts`; `frontend/src/app/Services/request.interceptor.ts`; `login.component.ts` | Carries authenticated identity in bearer header and cookie | Token storage, expiry/revocation, cookie flags, replay protection, and server-side claim validation. |
+| 2FA and passkey endpoints | `/rest/2fa/*`, `/rest/passkey/*` in `server.ts`; `routes/2fa.ts`; `routes/passkey.ts` | Enroll, verify, list and remove authentication factors | Challenge binding, origin/RP ID verification, authentication before factor changes, rate limits, and credential ownership. |
+| Basket, checkout, coupon and order history | `/rest/basket/:id`, `/rest/basket/:id/checkout`, `/api/BasketItems`, `/rest/order-history` in `server.ts`; basket/order routes | Shopping and purchase workflow | Object ownership, quantity/price/discount integrity, concurrency, payment/wallet consistency, and order/PDF access. |
+| Address, card, wallet and delivery APIs | `/api/Addresss`, `/api/Cards`, `/rest/wallet/balance`, `/api/Deliverys`; `routes/address.ts`; `routes/payment.ts` | Account and checkout data management | User-to-record ownership, sensitive-field minimization, validation, and authorization for balance/delivery actions. |
+| Profile and image endpoints | `/profile`; `/profile/image/file`; `/profile/image/url`; `routes/updateUserProfile.ts`; image handlers | Manage profile data and image content | Cookie/bearer identity consistency, upload validation, remote URL retrieval, disk write safety, and content delivery. |
+| General file upload | `/file-upload` in `server.ts`; `routes/fileUpload.ts` | Handles complaint-related ZIP/XML/YAML input | File size/type/content handling, archive behavior, parser/resource limits, and filesystem separation. |
+| Filesystem-backed public/special paths | `/ftp`, `/infrastructure`, `/encryptionkeys`, `/support/logs`, `/.well-known`; `server.ts`; `routes/fileServer.ts` | Serve files or directory indexes as configured | Authorization, path normalization, unintended disclosure, directory listing, and file access policy. |
+| Privacy and export features | `/dataerasure`; `/rest/user/data-export`; `routes/dataErasure.ts`; `routes/dataExport.ts` | Data deletion request and consolidated export | Strong requester authentication, output minimization, record ownership, and safe template/file use. |
+| Administration and accounting functions | Angular `administration`/`accounting` routes; `/rest/admin/*`; `/api/Quantitys/:id`; `app.guard.ts`; `server.ts` | Administrative/configuration and accounting operations | Server-side role checks, client guard bypass resistance, network restrictions, and change auditing. |
+| B2B API and Swagger UI | `/b2b/v2/orders`; `/api-docs`; `server.ts`; `routes/b2bOrder.ts`; `swagger.yml` | Business order submission and API documentation | Authentication, payload validation, resource limits, documentation exposure, and partner-specific authorization. |
+| Socket.IO channel | `lib/startup/registerWebsocketEvents.ts`; `frontend/src/app/Services/socket-io.service.ts` | Server-start and notification events | Handshake authentication, origin policy, event-level authorization, input limits, and replay/abuse controls. |
+| Chat streaming interface | `/rest/chat`; `routes/chat.ts`; `frontend/src/app/Services/chat.service.ts` | Streams chatbot replies and tool calls | Prompt/data handling, endpoint authorization, tool authorization, outbound data minimization, rate/resource controls, and logs. |
+| External browser/service calls | `UserService.oauthLogin()`; `routes/chat.ts`; `config/default.yml`; `/rest/web3/*` in `server.ts` | Google user-info, configurable LLM, and Web3-related features | OAuth token handling, outbound endpoint allowlisting, secrets, third-party trust, and provider failure behavior. |
+| Metrics and request logging | `/metrics` in `server.ts`; `routes/metrics.ts`; Morgan setup in `server.ts` | Monitoring and operational telemetry | Authentication/network access, sensitive labels/data, retention, tamper resistance, and alerting. |
+
+## Confirmed controls visible at interface level
+
+The code includes some route-specific JWT middleware, selected role checks, rate limits for password reset/2FA endpoints, upload file-size limits, profile-image content-type detection, Prometheus metrics, and request logging. These controls are evidence of intent, but their full effectiveness has not been tested in this phase. See `server.ts`, `lib/insecurity.ts`, `routes/2fa.ts`, `routes/fileUpload.ts`, and `routes/profileImageFileUpload.ts`.
